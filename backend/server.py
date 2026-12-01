@@ -18,6 +18,7 @@ import hmac
 import html as html_lib
 import json
 import math
+import contextvars
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +32,8 @@ import pytz
 from dateutil.relativedelta import relativedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Header, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -73,6 +76,9 @@ PURCHASE_ALERT_EMAILS = [e.strip() for e in os.environ.get("PURCHASE_ALERT_EMAIL
 # shows users for "email us" (optional; when unset the app shows only the form).
 SUPPORT_EMAILS = [e.strip() for e in os.environ.get("SUPPORT_EMAILS", "").split(",") if e.strip()] or PURCHASE_ALERT_EMAILS
 SUPPORT_PUBLIC_EMAIL = os.environ.get("SUPPORT_PUBLIC_EMAIL", "").strip()
+# Who gets failed-send alerts and the weekly summary report. Comma-separated;
+# defaults to the business owner so nothing has to be configured on Railway.
+ADMIN_ALERT_EMAILS = [e.strip() for e in os.environ.get("ADMIN_ALERT_EMAILS", "").split(",") if e.strip()] or ["sandeep.exp@gmail.com"]
 
 # Payments. Mobile purchases go through RevenueCat (App Store / Play billing);
 # web purchases go through Razorpay. Each side stays disabled until its keys are set.
@@ -231,6 +237,10 @@ class ReminderUpdate(BaseModel):
     repeat_count: Optional[int] = Field(default=None, ge=-1, le=9999)
     repeat_interval_hours: Optional[float] = Field(default=None, ge=0.016, le=43800)
     lead_minutes: Optional[int] = Field(default=None, ge=0)
+    # For a reminder for someone else: fill in their number / email when a channel
+    # that needs it is switched on later.
+    target_phone: Optional[str] = Field(default=None, max_length=30)
+    target_email: Optional[EmailStr] = None
 
 
 class ReminderOut(BaseModel):
@@ -407,6 +417,21 @@ async def _touch_last_active(user: dict) -> None:
 
 
 # ---------------- Senders (all graceful) ----------------
+# The last provider error for a WhatsApp/SMS/email send in the current task, so
+# _send_paid can say *why* a paid message failed (Twilio code, Resend message)
+# without changing every sender's return type.
+_send_error: contextvars.ContextVar = contextvars.ContextVar("rymind_send_error", default=None)
+
+
+def _note_send_error(channel: str, code, message, reason: Optional[str] = None) -> None:
+    _send_error.set({
+        "channel": channel,
+        "code": code if isinstance(code, int) else None,
+        "message": str(message or "")[:400],
+        "reason": reason,
+    })
+
+
 async def send_expo_push(token: str, title: str, body: str, data: dict | None = None) -> bool:
     if not token:
         logger.info("[push] skip — no token")
@@ -470,6 +495,7 @@ async def send_whatsapp(
     """
     if not _twilio_ready() or not TWILIO_WA_FROM:
         logger.info("[whatsapp MOCK] to=%s body=%s", to_phone, body[:80])
+        _note_send_error("whatsapp", None, "Twilio WhatsApp isn't configured on the server.", "not_configured")
         return False
     try:
         import json as _json
@@ -497,6 +523,7 @@ async def send_whatsapp(
         return True
     except Exception as e:
         logger.warning("[whatsapp] failed: %s", e)
+        _note_send_error("whatsapp", getattr(e, "code", None), getattr(e, "msg", None) or e)
         return False
 
 
@@ -510,6 +537,7 @@ async def send_sms_detailed(to_phone: str, body: str) -> tuple[bool, Optional[in
     Twilio isn't configured or the error carried no code)."""
     if not _twilio_ready() or not TWILIO_PHONE:
         logger.info("[sms MOCK] to=%s body=%s", to_phone, body[:80])
+        _note_send_error("sms", None, "Twilio SMS isn't configured on the server.", "not_configured")
         return False, None
     try:
         from twilio.rest import Client  # type: ignore
@@ -528,12 +556,14 @@ async def send_sms_detailed(to_phone: str, body: str) -> tuple[bool, Optional[in
         # 21408 region not enabled, 21211 invalid number) — log it so failures are diagnosable.
         code = getattr(e, "code", None)
         logger.warning("[sms] failed to=%s code=%s: %s", to_phone, code, e)
+        _note_send_error("sms", code, getattr(e, "msg", None) or e)
         return False, code if isinstance(code, int) else None
 
 
 async def send_email(to_email: str, subject: str, html: str, reply_to: Optional[str] = None) -> bool:
     if not RESEND_KEY:
         logger.info("[email MOCK] to=%s subject=%s", to_email, subject)
+        _note_send_error("email", None, "Resend isn't configured on the server.", "not_configured")
         return False
     try:
         import resend  # type: ignore
@@ -555,6 +585,7 @@ async def send_email(to_email: str, subject: str, html: str, reply_to: Optional[
         return True
     except Exception as e:
         logger.warning("[email] failed: %s", e)
+        _note_send_error("email", None, e)
         return False
 
 
@@ -926,13 +957,19 @@ async def _send_paid(
     )
     if not reserved:
         return "no_credits"
+    _send_error.set(None)
     try:
         ok = await send()
     except Exception as e:
         logger.warning("[credits] %s send raised: %s", channel, e)
+        _note_send_error(channel, getattr(e, "code", None), e)
         ok = False
     if not ok:
         await db.users.update_one({"id": user["id"]}, {"$inc": {"credits_tenths": cost}})
+        try:
+            await _record_send_failure(user, reminder, channel, role, _send_error.get())
+        except Exception as e:
+            logger.warning("[alerts] couldn't record send failure: %s", e)
         return "failed"
     try:
         await db.credit_ledger.insert_one({
@@ -1494,10 +1531,23 @@ async def lifespan(app: FastAPI):
     await db.reminder_logs.create_index("fired_at")
     await db.support_requests.create_index([("ip", 1), ("created_at", -1)])
     await db.support_requests.create_index("created_at")
+    await db.send_failures.create_index("created_at")
+    await db.send_failures.create_index([("alerted", 1), ("created_at", 1)])
     await _migrate_existing_users_to_credits()
     await _backfill_send_stats()
     _spawn(_send_missed_purchase_alerts())
     scheduler.start()
+    # Weekly summary email, Monday 9:00 India time, and the hourly digest of failed
+    # sends that weren't emailed individually.
+    scheduler.add_job(
+        _send_weekly_report, CronTrigger(day_of_week="mon", hour=9, minute=0, timezone=pytz.timezone("Asia/Kolkata")),
+        id="weekly_report", replace_existing=True, misfire_grace_time=6 * 3600,
+    )
+    scheduler.add_job(
+        _send_failure_digest, IntervalTrigger(hours=1), id="send_failure_digest",
+        replace_existing=True, misfire_grace_time=1800,
+    )
+    _spawn(_send_weekly_report())  # catch up if the server was down on Monday morning
     # reschedule all active reminders
     async for r in db.reminders.find({"status": {"$in": ["pending", "active"]}}, {"_id": 0}):
         await _schedule_reminder_job(r)
@@ -2254,16 +2304,50 @@ async def update_reminder(rid: str, body: ReminderUpdate, current=Depends(get_cu
     if not r:
         raise HTTPException(404, "Reminder not found")
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
+    target_phone = updates.pop("target_phone", None)
+    target_email = updates.pop("target_email", None)
     if "scheduled_at" in updates:
         _parse_iso(updates["scheduled_at"])  # validate
     if "channels" in updates:
+        chans = list(dict.fromkeys(updates["channels"]))  # dedupe, keep order
+        if not chans:
+            raise HTTPException(400, "Keep at least one channel on.")
+        updates["channels"] = chans
         await _enforce_plan_limits(
-            current, updates["channels"], new_reminder=False, existing_channels=r.get("channels", [])
+            current, chans, new_reminder=False, existing_channels=r.get("channels", [])
         )
+        target = dict(r.get("target") or {})
+        if not target.get("is_self", True):
+            if target_phone is not None:
+                try:
+                    target["phone"] = _validate_contact_phone(target_phone)
+                except ValueError as e:
+                    raise HTTPException(400, str(e))
+            if target_email is not None:
+                target["email"] = str(target_email).strip().lower()
+            if any(c in chans for c in ("whatsapp", "sms")) and not (target.get("phone") or "").strip():
+                raise HTTPException(400, "Add their phone number to send by WhatsApp or SMS.")
+            if "email" in chans and not (target.get("email") or "").strip():
+                raise HTTPException(400, "Add their email address to send by email.")
+            updates["target"] = target
+        # A removed channel can't still be waiting to be sent by hand.
+        if r.get("pending_channels"):
+            updates["pending_channels"] = [c for c in r["pending_channels"] if c in chans]
     if updates:
         await db.reminders.update_one({"id": rid}, {"$set": updates})
     fresh = await db.reminders.find_one({"id": rid}, {"_id": 0})
-    if fresh.get("status") in ("pending", "active"):
+    # Removing the last channel that was waiting for a manual send can finish a
+    # reminder whose repeats are already used up.
+    rc = fresh.get("repeat_count", 1)
+    if (fresh.get("status") in ("pending", "active") and not fresh.get("pending_channels")
+            and rc != -1 and fresh.get("triggered_count", 0) >= rc):
+        await db.reminders.update_one({"id": rid}, {"$set": {"status": "completed", "next_fire_at": None}})
+        try:
+            scheduler.remove_job(_job_id(rid))
+        except Exception:
+            pass
+        fresh = await db.reminders.find_one({"id": rid}, {"_id": 0})
+    elif fresh.get("status") in ("pending", "active"):
         await _schedule_reminder_job(fresh)
     out = _reminder_to_out(fresh)
     try:
@@ -3813,11 +3897,13 @@ async def admin_overview(
     tz, s, e, start_d, end_d = _admin_range(start, end, tz_offset_minutes)
     hourly = start_d == end_d
 
-    users, reminders, logs, active_now = await asyncio.gather(
+    users, reminders, logs, active_now, failures = await asyncio.gather(
         db.users.find({}, {"_id": 0, "created_at": 1}).to_list(None),
         db.reminders.find({}, {"_id": 0, "created_at": 1}).to_list(None),
         _logs_between(s, e, {"_id": 0, "fired_at": 1, "delivered": 1, "results": 1}),
         db.reminders.count_documents({"status": {"$in": ["pending", "active"]}}),
+        db.send_failures.find({"created_at": {"$gte": s.isoformat(), "$lt": e.isoformat()}},
+                              {"_id": 0, "channel": 1, "hint": 1, "kind": 1, "key": 1}).to_list(None),
     )
 
     if hourly:
@@ -3860,6 +3946,19 @@ async def admin_overview(
         "sent": {"total": total_sent, "by_channel": by_channel,
                  "series": [{"bucket": k, **sent[k]} for k in keys]},
         "reminders": {"created": created, "active_now": active_now},
+        # Paid messages a provider rejected (users were refunded). Reasons are grouped.
+        "failed": {
+            "total": len(failures),
+            "by_channel": {ch: sum(1 for f in failures if f.get("channel") == ch) for ch in SEND_CHANNELS},
+            "reasons": [
+                {"channel": k.split(":")[0], "hint": v["hint"], "kind": v["kind"], "count": v["count"]}
+                for k, v in sorted(
+                    {f["key"]: {"hint": f.get("hint"), "kind": f.get("kind"),
+                                "count": sum(1 for g in failures if g["key"] == f["key"])}
+                     for f in failures}.items(),
+                    key=lambda kv: kv[1]["count"], reverse=True)
+            ],
+        },
         "all_time": {"users": len(users), "reminders": len(reminders)},
     }
 
@@ -4115,6 +4214,383 @@ async def admin_support(x_admin_key: Optional[str] = Header(None)):
     _require_admin(x_admin_key)
     docs = await db.support_requests.find({}, {"_id": 0, "ip": 0}).sort("created_at", -1).limit(200).to_list(200)
     return {"messages": docs}
+
+
+# ------- Failed-send alerts -------
+# Every paid WhatsApp/SMS/email that a provider rejects is saved to send_failures
+# with the provider's error and a plain-English reason, and emailed to
+# ADMIN_ALERT_EMAILS so account problems (Twilio suspended or out of balance,
+# Resend key/domain/quota) are caught early. The first failure of each kind is
+# emailed right away; repeats of the same kind within the hour are bundled into
+# one hourly digest, so an outage doesn't send hundreds of emails.
+ALERT_REPEAT_WINDOW = timedelta(hours=1)
+IST = timezone(timedelta(hours=5, minutes=30))
+_CHANNEL_NAME = {"push": "App notification", "whatsapp": "WhatsApp", "sms": "SMS", "email": "Email"}
+
+# kind: "account" = something on our side needs fixing (billing, setup);
+#       "recipient" = a problem with that one number/address.
+_TWILIO_REASONS: dict[int, tuple[str, str]] = {
+    20003: ("account", "Twilio refused the account login. The Twilio account is probably suspended or out of balance, or its keys changed. Check billing in the Twilio console."),
+    20005: ("account", "The Twilio account isn't active (suspended or closed). This is usually an unpaid balance. Check billing in the Twilio console."),
+    20429: ("account", "Twilio is rate-limiting us (too many messages at once)."),
+    21606: ("account", "The Twilio sending number can't send to this destination."),
+    21408: ("account", "The Twilio account isn't allowed to send to this country. Turn it on under Messaging > Geo permissions in Twilio."),
+    21608: ("account", "The Twilio account is still a trial and can only send to verified numbers. Upgrade the Twilio account."),
+    21211: ("recipient", "The phone number isn't valid."),
+    21610: ("recipient", "This person has opted out (they replied STOP)."),
+    21612: ("recipient", "Twilio can't route a message to this number."),
+    21614: ("recipient", "The number isn't a mobile number, so it can't get SMS."),
+    63003: ("recipient", "This number isn't on WhatsApp."),
+    63007: ("account", "The WhatsApp sender isn't set up on Twilio."),
+    63016: ("account", "WhatsApp only allows approved templates outside the 24-hour window. Check the WhatsApp template on Twilio."),
+    63018: ("account", "WhatsApp's rate limit was reached."),
+}
+
+
+def _failure_reason(channel: str, err: dict) -> tuple[str, str]:
+    code = err.get("code")
+    msg = (err.get("message") or "").lower()
+    if err.get("reason") == "not_configured":
+        return "account", err.get("message") or "This channel isn't configured on the server."
+    if code in _TWILIO_REASONS:
+        return _TWILIO_REASONS[code]
+    if channel == "email":
+        if any(k in msg for k in ("api key", "api_key", "unauthorized", "forbidden", "401", "403")):
+            return "account", "Resend rejected the API key. Check the key in Resend and on Railway."
+        if "domain" in msg:
+            return "account", "The sending domain isn't verified in Resend."
+        if any(k in msg for k in ("quota", "daily", "monthly", "limit")):
+            return "account", "The Resend sending limit for the plan was reached. Check the Resend plan."
+        if "rate" in msg or "429" in msg:
+            return "account", "Resend is rate-limiting us (too many emails at once)."
+        if "invalid" in msg and ("to" in msg or "email" in msg):
+            return "recipient", "The email address isn't valid."
+        return "account", "Resend didn't accept the email. See the error for details."
+    if code:
+        return "account", f"Twilio returned error {code}. Look it up at twilio.com/docs/api/errors/{code}."
+    return "account", "The provider didn't accept the message. See the error for details."
+
+
+async def _record_send_failure(user: dict, reminder: dict, channel: str, role: str, err: Optional[dict]) -> None:
+    err = err or {}
+    kind, hint = _failure_reason(channel, err)
+    code = err.get("code")
+    key = f"{channel}:{code if code is not None else (err.get('reason') or kind)}"
+    now = datetime.now(timezone.utc)
+    target = reminder.get("target") or {}
+    doc = {
+        "id": str(uuid.uuid4()),
+        "key": key,
+        "channel": channel,
+        "code": code,
+        "error": err.get("message") or "The provider did not accept the message.",
+        "kind": kind,
+        "hint": hint,
+        "role": role,
+        "user_id": user.get("id"),
+        "user_name": user.get("full_name"),
+        "user_email": user.get("email"),
+        "user_phone": user.get("phone_full"),
+        "reminder_id": reminder.get("id"),
+        "reminder_title": reminder.get("title"),
+        "target_name": None if role == "self" else target.get("name"),
+        "alerted": False,
+        "created_at": now.isoformat(),
+    }
+    await db.send_failures.insert_one(dict(doc))
+
+    # One immediate email per kind of failure per hour. The upsert only matches when
+    # the last alert for this key is older than the window; otherwise it tries to
+    # insert a second doc with the same id and hits the unique index = throttled.
+    try:
+        await db.app_meta.find_one_and_update(
+            {"id": f"send_alert:{key}",
+             "$or": [{"at": {"$lt": (now - ALERT_REPEAT_WINDOW).isoformat()}}, {"at": {"$exists": False}}]},
+            {"$set": {"at": now.isoformat()}},
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        return  # alerted recently; the hourly digest will cover this one
+    await db.send_failures.update_one({"id": doc["id"]}, {"$set": {"alerted": True}})
+    _spawn(_email_failure_alert(doc))
+
+
+def _ist(v) -> str:
+    dt = _parse_dt(v)
+    return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST") if dt else "-"
+
+
+def _kv_table(rows: list[tuple[str, object]]) -> str:
+    esc = lambda v: html_lib.escape(str(v)) if v not in (None, "") else "-"
+    return (
+        '<table style="border-collapse:collapse;font-size:14px;margin:0 0 16px">'
+        + "".join(
+            f'<tr><td style="padding:6px 12px 6px 0;color:#6B756E;white-space:nowrap;vertical-align:top">{k}</td>'
+            f'<td style="padding:6px 0;color:#1B1F1A;font-weight:600;overflow-wrap:anywhere">{esc(v)}</td></tr>'
+            for k, v in rows
+        )
+        + "</table>"
+    )
+
+
+async def _send_admin_email(subject: str, html: str) -> bool:
+    ok = False
+    for to in ADMIN_ALERT_EMAILS:
+        ok = await send_email(to, subject, html) or ok
+    return ok
+
+
+async def _email_failure_alert(doc: dict) -> None:
+    ch = _CHANNEL_NAME.get(doc["channel"], doc["channel"])
+    action = doc["kind"] == "account"
+    callout = (
+        '<div style="background:#FDECEC;border-radius:12px;padding:12px 14px;color:#8A2A2A;font-weight:600;margin:0 0 16px">'
+        f'Needs attention: {html_lib.escape(doc["hint"])}</div>'
+        if action else
+        f'<p style="margin:0 0 16px">{html_lib.escape(doc["hint"])} This is about one recipient, not your account.</p>'
+    )
+    body = (
+        f'<p style="margin:0 0 14px">A {ch} reminder couldn\'t be sent. The user wasn\'t charged for it.</p>'
+        + callout
+        + _kv_table([
+            ("Channel", ch),
+            ("Error", f"{doc['code']}: {doc['error']}" if doc.get("code") else doc["error"]),
+            ("User", f"{doc.get('user_name') or '-'} ({doc.get('user_email') or '-'})"),
+            ("Phone", doc.get("user_phone")),
+            ("Reminder", doc.get("reminder_title")),
+            ("Sent as", "Their own reminder" if doc["role"] == "self" else f"Their copy of a reminder for {doc.get('target_name') or 'someone else'}"),
+            ("Time", _ist(doc["created_at"])),
+        ])
+        + '<p style="margin:0;color:#6B756E;font-size:13px">If the same thing keeps failing in the next hour, '
+          "you'll get one summary email instead of one email per message.</p>"
+    )
+    subject = f"Rymind: {ch} send failed" + (" - needs attention" if action else "")
+    await _send_admin_email(subject, _branded_email_html(f"{ch} send failed", body, None, None,
+                                                         "Sent automatically by Rymind when a message fails."))
+
+
+async def _send_failure_digest() -> None:
+    """Hourly: one email covering the failures that weren't emailed individually."""
+    docs = await db.send_failures.find({"alerted": False}, {"_id": 0}).sort("created_at", 1).to_list(5000)
+    if not docs:
+        return
+    groups: dict[str, list[dict]] = {}
+    for d in docs:
+        groups.setdefault(d["key"], []).append(d)
+    rows = ""
+    for items in sorted(groups.values(), key=len, reverse=True):
+        d = items[0]
+        users = {x.get("user_id") for x in items}
+        rows += (
+            '<tr style="border-top:1px solid #E5E7E0">'
+            f'<td style="padding:8px 8px 8px 0;font-weight:700;vertical-align:top">{len(items)}</td>'
+            f'<td style="padding:8px 8px;vertical-align:top">{_CHANNEL_NAME.get(d["channel"], d["channel"])}</td>'
+            f'<td style="padding:8px 0;vertical-align:top">{html_lib.escape(d["hint"])}'
+            f'<div style="color:#6B756E;font-size:12px;margin-top:2px">{html_lib.escape(str(d.get("code") or ""))} {html_lib.escape(d["error"][:160])}'
+            f' · {len(users)} user{"s" if len(users) != 1 else ""} · {_ist(items[0]["created_at"])} to {_ist(items[-1]["created_at"])}</div></td></tr>'
+        )
+    body = (
+        f'<p style="margin:0 0 14px">{len(docs)} more message{"s" if len(docs) != 1 else ""} failed in the last hour. '
+        "Users weren't charged for any of them.</p>"
+        '<table style="border-collapse:collapse;font-size:14px;width:100%"><tr style="color:#6B756E;font-size:12px;text-align:left">'
+        '<th style="padding:0 8px 6px 0">Failed</th><th style="padding:0 8px 6px">Channel</th><th style="padding:0 0 6px">Why</th></tr>'
+        f"{rows}</table>"
+    )
+    ok = await _send_admin_email(
+        f"Rymind: {len(docs)} more sends failed in the last hour",
+        _branded_email_html("Failed sends this hour", body, None, None, "Sent automatically by Rymind."),
+    )
+    if ok:
+        await db.send_failures.update_many({"id": {"$in": [d["id"] for d in docs]}}, {"$set": {"alerted": True}})
+
+
+# ------- Weekly summary report -------
+async def _period_stats(s: datetime, e: datetime) -> dict:
+    users, reminders, logs, active_now, usage, pays, failures = await asyncio.gather(
+        db.users.find({}, {"_id": 0, "id": 1, "full_name": 1, "email": 1, "created_at": 1}).to_list(None),
+        db.reminders.find({}, {"_id": 0, "created_at": 1}).to_list(None),
+        _logs_between(s, e, {"_id": 0, "user_id": 1, "delivered": 1, "results": 1}),
+        db.reminders.count_documents({"status": {"$in": ["pending", "active"]}}),
+        db.credit_ledger.aggregate([
+            {"$match": {"kind": "usage", "created_at": {"$gte": s.isoformat(), "$lt": e.isoformat()}}},
+            {"$group": {"_id": "$channel", "tenths": {"$sum": "$delta_tenths"}}},
+        ]).to_list(10),
+        db.payments.find({"status": "paid", "environment": {"$ne": "SANDBOX"}},
+                         {"_id": 0, "amount": 1, "currency": 1, "paid_at": 1, "created_at": 1}).to_list(None),
+        db.send_failures.find({"created_at": {"$gte": s.isoformat(), "$lt": e.isoformat()}},
+                              {"_id": 0, "key": 1, "channel": 1, "hint": 1, "kind": 1}).to_list(None),
+    )
+    names = {u.get("id"): u for u in users}
+    by_channel = {ch: 0 for ch in SEND_CHANNELS}
+    users_by_channel: dict[str, set] = {ch: set() for ch in SEND_CHANNELS}
+    per_user: dict[str, dict] = {}
+    sent = 0
+    for log in logs:
+        chans = _log_channels(log)
+        if not chans:
+            continue
+        sent += 1
+        uid = log.get("user_id")
+        pu = per_user.setdefault(uid, {"total": 0, "channels": {ch: 0 for ch in SEND_CHANNELS}})
+        pu["total"] += 1
+        for ch in chans:
+            if ch in by_channel:
+                by_channel[ch] += 1
+                users_by_channel[ch].add(uid)
+                pu["channels"][ch] += 1
+    top = sorted(per_user.items(), key=lambda kv: kv[1]["total"], reverse=True)[:10]
+    revenue: dict[str, float] = {}
+    purchases = 0
+    for p in pays:
+        if _in_range(p.get("paid_at") or p.get("created_at"), s, e):
+            purchases += 1
+            cur = p.get("currency") or "?"
+            revenue[cur] = round(revenue.get(cur, 0) + float(p.get("amount") or 0), 2)
+    fail_groups: dict[str, dict] = {}
+    for f in failures:
+        g = fail_groups.setdefault(f["key"], {"channel": f["channel"], "hint": f["hint"], "kind": f["kind"], "count": 0})
+        g["count"] += 1
+    return {
+        "new_users": sum(1 for u in users if _in_range(u.get("created_at"), s, e)),
+        "total_users": len(users),
+        "sent": sent,
+        "by_channel": by_channel,
+        "users_by_channel": {ch: len(v) for ch, v in users_by_channel.items()},
+        "active_senders": len(per_user),
+        "top_users": [{"name": (names.get(uid) or {}).get("full_name") or "Unknown",
+                       "email": (names.get(uid) or {}).get("email") or "",
+                       "total": v["total"], "channels": v["channels"]} for uid, v in top],
+        "reminders_created": sum(1 for r in reminders if _in_range(r.get("created_at"), s, e)),
+        "active_now": active_now,
+        "credits_used": round(-sum(int(u.get("tenths") or 0) for u in usage) / 10, 1),
+        "credits_by_channel": {u["_id"]: round(-int(u.get("tenths") or 0) / 10, 1) for u in usage if u.get("_id")},
+        "purchases": purchases,
+        "revenue": revenue,
+        "failed": len(failures),
+        "failures": sorted(fail_groups.values(), key=lambda g: g["count"], reverse=True),
+    }
+
+
+def _report_week(now: Optional[datetime] = None):
+    """The last full Monday-Sunday week (India time) whose report is due, i.e. once
+    it's past Monday 9:00 IST. Returns (week_start_date, start_utc, end_utc)."""
+    now_ist = (now or datetime.now(timezone.utc)).astimezone(IST)
+    monday = now_ist.date() - timedelta(days=now_ist.weekday())
+    due = datetime.combine(monday, datetime.min.time(), IST) + timedelta(hours=9)
+    week_start = monday - timedelta(days=7 if now_ist >= due else 14)
+    s = datetime.combine(week_start, datetime.min.time(), IST).astimezone(timezone.utc)
+    return week_start, s, s + timedelta(days=7)
+
+
+def _delta(cur: float, prev: float) -> str:
+    diff = round(cur - prev, 1)
+    if diff == 0:
+        return '<span style="color:#94978F">same as last week</span>'
+    color, arrow = ("#3E6955", "▲") if diff > 0 else ("#C25E5E", "▼")
+    shown = f"{abs(diff):,g}"
+    return f'<span style="color:{color}">{arrow} {shown} vs last week</span>'
+
+
+def _weekly_report_html(week_start, cur: dict, prev: dict) -> str:
+    n = lambda v: f"{v:,g}"
+
+    def stat(label: str, key: str, value=None) -> str:
+        v = cur[key] if value is None else value
+        return (
+            '<td style="padding:10px;width:50%;vertical-align:top;background:#F8F9F7;border-radius:12px">'
+            f'<div style="color:#6B756E;font-size:12px">{label}</div>'
+            f'<div style="font-size:24px;font-weight:800;color:#1B1F1A;margin-top:2px">{n(v)}</div>'
+            f'<div style="font-size:12px;margin-top:2px">{_delta(v, prev[key]) if value is None else ""}</div></td>'
+        )
+
+    def grid(cells: list[str]) -> str:
+        rows = "".join(
+            f'<tr>{cells[i]}<td style="width:8px"></td>{cells[i + 1] if i + 1 < len(cells) else "<td></td>"}</tr>'
+            f'<tr><td style="height:8px"></td></tr>'
+            for i in range(0, len(cells), 2)
+        )
+        return f'<table style="border-collapse:separate;width:100%;margin:0 0 18px">{rows}</table>'
+
+    h2 = lambda t: f'<h2 style="font-size:16px;color:#1B1F1A;margin:22px 0 10px">{t}</h2>'
+    ch_rows = "".join(
+        '<tr style="border-top:1px solid #E5E7E0">'
+        f'<td style="padding:8px 0">{_CHANNEL_NAME[ch]}</td>'
+        f'<td style="padding:8px;text-align:right;font-weight:700">{n(cur["by_channel"][ch])}</td>'
+        f'<td style="padding:8px;text-align:right">{n(cur["users_by_channel"][ch])}</td>'
+        f'<td style="padding:8px 0;text-align:right;font-size:12px">{_delta(cur["by_channel"][ch], prev["by_channel"][ch])}</td></tr>'
+        for ch in SEND_CHANNELS
+    )
+    channels = (
+        '<table style="border-collapse:collapse;width:100%;font-size:14px">'
+        '<tr style="color:#6B756E;font-size:12px;text-align:left"><th style="padding:0 0 6px">Channel</th>'
+        '<th style="padding:0 8px 6px;text-align:right">Messages</th><th style="padding:0 8px 6px;text-align:right">Users</th><th></th></tr>'
+        f"{ch_rows}</table>"
+    )
+    top = "".join(
+        '<tr style="border-top:1px solid #E5E7E0">'
+        f'<td style="padding:8px 0">{html_lib.escape(u["name"])}<div style="color:#6B756E;font-size:12px">{html_lib.escape(u["email"])}</div></td>'
+        f'<td style="padding:8px 0;text-align:right;font-weight:700;vertical-align:top">{n(u["total"])}</td>'
+        f'<td style="padding:8px 0 8px 8px;text-align:right;color:#6B756E;font-size:12px;vertical-align:top">'
+        + " · ".join(f'{_CHANNEL_NAME[ch].replace("App notification", "Notif")} {u["channels"][ch]}' for ch in SEND_CHANNELS if u["channels"][ch])
+        + "</td></tr>"
+        for u in cur["top_users"]
+    ) or '<tr><td style="color:#94978F;padding:8px 0">Nobody sent reminders this week.</td></tr>'
+    revenue = ", ".join(_money(a, c) for c, a in sorted(cur["revenue"].items())) or "None"
+    fails = "".join(
+        f'<li style="margin:0 0 6px"><b>{g["count"]}</b> {_CHANNEL_NAME.get(g["channel"], g["channel"])}: {html_lib.escape(g["hint"])}</li>'
+        for g in cur["failures"]
+    )
+    end = week_start + timedelta(days=6)
+    body = (
+        f'<p style="margin:0 0 16px">Here\'s how Rymind did from {week_start.strftime("%d %b")} to {end.strftime("%d %b %Y")} (Monday to Sunday, India time).</p>'
+        + grid([
+            stat("New users", "new_users"),
+            stat("Reminders sent", "sent"),
+            stat("Users who sent reminders", "active_senders"),
+            stat("Reminders created", "reminders_created"),
+            stat("Total users", "total_users", cur["total_users"]),
+            stat("Active reminders now", "active_now", cur["active_now"]),
+        ])
+        + h2("Channels used")
+        + '<p style="margin:0 0 8px;color:#6B756E;font-size:13px">Messages sent on each channel, and how many different users used it.</p>'
+        + channels
+        + h2("Top 10 users")
+        + f'<table style="border-collapse:collapse;width:100%;font-size:14px">{top}</table>'
+        + h2("Credits and sales")
+        + _kv_table([
+            ("Credits used", f'{cur["credits_used"]:,g}'),
+            ("Purchases", cur["purchases"]),
+            ("Revenue", revenue),
+        ])
+        + h2("Failed sends")
+        + (f'<ul style="margin:0;padding-left:18px">{fails}</ul>' if fails else
+           '<p style="margin:0;color:#3E6955">No failed sends this week.</p>')
+    )
+    return _branded_email_html("Your weekly Rymind report", body, "Open admin panel",
+                               f"{WEB_APP_URL}/jhkuiyiwew/admin/dashboard",
+                               "Sent automatically every Monday at 9:00 AM India time.")
+
+
+async def _send_weekly_report() -> None:
+    """Email last week's summary once. The app_meta marker makes it send only once
+    per week, also across restarts; the startup call catches up a missed Monday."""
+    try:
+        week_start, s, e = _report_week()
+        marker = f"weekly_report:{week_start.isoformat()}"
+        try:
+            await db.app_meta.insert_one({"id": marker, "at": datetime.now(timezone.utc).isoformat()})
+        except DuplicateKeyError:
+            return
+        cur, prev = await asyncio.gather(_period_stats(s, e), _period_stats(s - timedelta(days=7), s))
+        end = week_start + timedelta(days=6)
+        ok = await _send_admin_email(
+            f"Rymind weekly report: {week_start.strftime('%d %b')} - {end.strftime('%d %b %Y')}",
+            _weekly_report_html(week_start, cur, prev),
+        )
+        if not ok:  # let the next start or Monday retry
+            await db.app_meta.delete_one({"id": marker})
+    except Exception as e:
+        logger.warning("[weekly-report] failed: %s", e)
 
 
 # ------- Admin: email broadcast -------
