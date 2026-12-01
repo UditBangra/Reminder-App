@@ -8,6 +8,10 @@ import {
   Alert,
   Linking,
   Platform,
+  Modal,
+  TextInput,
+  KeyboardAvoidingView,
+  ActivityIndicator,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, useFocusEffect } from "expo-router";
@@ -15,7 +19,8 @@ import { Ionicons } from "@expo/vector-icons";
 import { Button, Card, SectionTitle, Badge } from "../../src/ui";
 import { colors, radius, spacing } from "../../src/theme";
 import { apiFetch } from "../../src/api";
-import { fmtDate, fmtRelative } from "../../src/utils";
+import { fmtDate, fmtRelative, isValidEmail } from "../../src/utils";
+import { formatCredits, useBilling } from "../../src/billing";
 
 type Reminder = {
   id: string;
@@ -56,6 +61,7 @@ export default function ReminderDetail() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const [r, setR] = useState<Reminder | null>(null);
+  const [editing, setEditing] = useState(false);
 
   const load = async () => {
     try {
@@ -224,7 +230,15 @@ export default function ReminderDetail() {
         </Card>
 
         <View style={{ marginTop: spacing.lg }}>
-          <SectionTitle>Delivery channels</SectionTitle>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <SectionTitle>Delivery channels</SectionTitle>
+            {(r.status === "pending" || r.status === "active") && (
+              <TouchableOpacity onPress={() => setEditing(true)} hitSlop={8} style={styles.editBtn} testID="edit-channels">
+                <Ionicons name="create-outline" size={15} color={colors.primary} />
+                <Text style={styles.editText}>Edit</Text>
+              </TouchableOpacity>
+            )}
+          </View>
           {r.pending_channels && r.pending_channels.length > 0 && (
             <Card
               style={{
@@ -287,9 +301,240 @@ export default function ReminderDetail() {
           </View>
         )}
       </ScrollView>
+      <EditChannelsSheet
+        visible={editing}
+        reminder={r}
+        onClose={() => setEditing(false)}
+        onSaved={(fresh) => { setR(fresh); setEditing(false); }}
+      />
     </SafeAreaView>
   );
 }
+
+const CHANNEL_ORDER = ["push", "whatsapp", "sms", "email"] as const;
+
+// Turn channels on or off for a reminder that's still running. The backend checks
+// the same rules (plan, contact details) and they apply from the next time it fires.
+function EditChannelsSheet({
+  visible,
+  reminder,
+  onClose,
+  onSaved,
+}: {
+  visible: boolean;
+  reminder: Reminder;
+  onClose: () => void;
+  onSaved: (r: Reminder) => void;
+}) {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { billing } = useBilling();
+  const [picked, setPicked] = useState<string[]>(reminder.channels);
+  const [phone, setPhone] = useState(reminder.target?.phone || "");
+  const [email, setEmail] = useState(reminder.target?.email || "");
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+
+  const isSelf = reminder.target?.is_self !== false;
+  const isFree = billing?.plan === "free";
+  const rates = billing?.rates;
+
+  // Start from the saved channels each time the sheet opens.
+  React.useEffect(() => {
+    if (visible) {
+      setPicked(reminder.channels);
+      setPhone(reminder.target?.phone || "");
+      setEmail(reminder.target?.email || "");
+      setErr("");
+    }
+  }, [visible, reminder]);
+
+  // On Free, paid channels can be switched off but not on.
+  const locked = (c: string) => isFree && c !== "push" && !reminder.channels.includes(c);
+  const toggle = (c: string) => {
+    if (locked(c)) return;
+    setErr("");
+    setPicked((p) => (p.includes(c) ? p.filter((x) => x !== c) : [...p, c]));
+  };
+  const needsPhone = !isSelf && (picked.includes("whatsapp") || picked.includes("sms"));
+  const needsEmail = !isSelf && picked.includes("email");
+  const costOf = (c: string) => {
+    if (c === "push") return "Free";
+    const v = rates ? (rates as unknown as Record<string, unknown>)[c] : null;
+    return typeof v === "number" ? `${formatCredits(v)} credits per message` : "";
+  };
+
+  const save = async () => {
+    setErr("");
+    if (picked.length === 0) return setErr("Keep at least one channel on.");
+    const digits = phone.replace(/\D/g, "");
+    if (needsPhone && (digits.length < 7 || digits.length > 15)) {
+      return setErr("Add their phone number with the country code, like +91 98765 43210.");
+    }
+    if (needsEmail && !isValidEmail(email)) return setErr("Add a valid email address for them.");
+    const body: Record<string, unknown> = { channels: CHANNEL_ORDER.filter((c) => picked.includes(c)) };
+    if (needsPhone && phone.trim() !== (reminder.target?.phone || "")) {
+      body.target_phone = phone.trim().startsWith("+") ? phone.trim() : `+${digits}`;
+    }
+    if (needsEmail && email.trim().toLowerCase() !== (reminder.target?.email || "")) {
+      body.target_email = email.trim().toLowerCase();
+    }
+    setSaving(true);
+    try {
+      const fresh = await apiFetch<Reminder>(`/reminders/${reminder.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      });
+      onSaved(fresh);
+    } catch (e: any) {
+      setErr(e.message || "Couldn't save the channels. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const whose = reminder.target?.name ? `${reminder.target.name}'s` : "Their";
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        <TouchableOpacity style={sheet.backdrop} activeOpacity={1} onPress={onClose} />
+        <View style={[sheet.panel, { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.sm }]}>
+          <View style={sheet.handle} />
+          <Text style={sheet.title}>Delivery channels</Text>
+          <Text style={sheet.sub}>Changes apply from the next time this reminder goes off.</Text>
+
+          <ScrollView style={{ maxHeight: 420 }} keyboardShouldPersistTaps="handled">
+            {CHANNEL_ORDER.map((c) => {
+              const on = picked.includes(c);
+              const isLocked = locked(c);
+              return (
+                <TouchableOpacity
+                  key={c}
+                  activeOpacity={0.8}
+                  onPress={() => toggle(c)}
+                  style={[sheet.row, on && sheet.rowOn, isLocked && { opacity: 0.55 }]}
+                  testID={`edit-ch-${c}`}
+                >
+                  <View style={styles.chIcon}>
+                    <Ionicons name={CHANNEL_META[c].icon} size={18} color={colors.primary} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: colors.text, fontWeight: "600" }}>{CHANNEL_META[c].label}</Text>
+                    <Text style={{ color: colors.textMuted, fontSize: 12, marginTop: 1 }}>
+                      {isLocked ? "Needs a credit pack" : costOf(c)}
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name={isLocked ? "lock-closed" : on ? "checkbox" : "square-outline"}
+                    size={22}
+                    color={on ? colors.primary : colors.textMuted}
+                  />
+                </TouchableOpacity>
+              );
+            })}
+
+            {isFree && (
+              <TouchableOpacity onPress={() => { onClose(); router.push("/plans"); }} style={{ marginTop: 4, marginBottom: 6 }}>
+                <Text style={{ color: colors.primary, fontWeight: "700", fontSize: 13 }}>
+                  See credit packs to unlock WhatsApp, SMS and email
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {needsPhone && (
+              <View style={{ marginTop: spacing.sm }}>
+                <Text style={sheet.label}>{`${whose} phone number`}</Text>
+                <TextInput
+                  value={phone}
+                  onChangeText={setPhone}
+                  placeholder="+91 98765 43210"
+                  placeholderTextColor={colors.placeholder}
+                  keyboardType="phone-pad"
+                  style={sheet.input}
+                  testID="edit-ch-phone"
+                />
+              </View>
+            )}
+            {needsEmail && (
+              <View style={{ marginTop: spacing.sm }}>
+                <Text style={sheet.label}>{`${whose} email`}</Text>
+                <TextInput
+                  value={email}
+                  onChangeText={setEmail}
+                  placeholder="name@example.com"
+                  placeholderTextColor={colors.placeholder}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  style={sheet.input}
+                  testID="edit-ch-email"
+                />
+              </View>
+            )}
+          </ScrollView>
+
+          {err ? <Text style={sheet.err}>{err}</Text> : null}
+          <View style={{ flexDirection: "row", gap: 10, marginTop: spacing.md }}>
+            <View style={{ flex: 1 }}>
+              <Button label="Cancel" variant="secondary" onPress={onClose} testID="edit-ch-cancel" />
+            </View>
+            <View style={{ flex: 1 }}>
+              {saving ? (
+                <View style={sheet.savingBox}><ActivityIndicator color="#fff" /></View>
+              ) : (
+                <Button label="Save" onPress={save} testID="edit-ch-save" />
+              )}
+            </View>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+const sheet = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: colors.overlay },
+  panel: {
+    backgroundColor: colors.background,
+    borderTopLeftRadius: radius.xl,
+    borderTopRightRadius: radius.xl,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+  },
+  handle: { alignSelf: "center", width: 40, height: 4, borderRadius: 2, backgroundColor: colors.border, marginBottom: spacing.md },
+  title: { fontSize: 20, fontWeight: "800", color: colors.text },
+  sub: { fontSize: 13, color: colors.textMuted, marginTop: 4, marginBottom: spacing.md },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 12,
+    borderRadius: radius.md,
+    marginBottom: 8,
+  },
+  rowOn: { borderColor: colors.primary, backgroundColor: colors.primaryTint },
+  label: { fontSize: 13, fontWeight: "600", color: colors.text, marginBottom: 6 },
+  input: {
+    height: 50,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    paddingHorizontal: 14,
+    backgroundColor: colors.surface,
+    fontSize: 16,
+    color: colors.text,
+  },
+  err: { color: colors.danger, fontSize: 13, marginTop: spacing.sm },
+  savingBox: {
+    height: 52,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+});
 
 function Row({ icon, label, value }: { icon: any; label: string; value: string }) {
   return (
@@ -338,6 +583,17 @@ const styles = StyleSheet.create({
     width: 36, height: 36, borderRadius: 10, backgroundColor: colors.primaryTint,
     alignItems: "center", justifyContent: "center", marginRight: 10,
   },
+  editBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.primaryTint,
+    marginBottom: 10,
+  },
+  editText: { color: colors.primary, fontWeight: "700", fontSize: 12 },
   sendBtn: {
     backgroundColor: colors.primary,
     paddingHorizontal: 14,
