@@ -49,6 +49,7 @@ Commits in this repo are split logically (backend vs frontend vs version bump) a
   - `_compute_next_fire(r)` derives the next UTC fire time from `scheduled_at`, `lead_minutes`, `repeat_interval_hours`, and `triggered_count`. It guards against `timedelta` overflow (huge intervals) by returning `None` instead of crashing.
   - `_schedule_reminder_job` registers an APScheduler `DateTrigger` job (job id `reminder:<id>`); `_fire_reminder` delivers and reschedules the next occurrence.
   - On startup, the FastAPI `lifespan` re-schedules every `pending`/`active` reminder, so the scheduler survives restarts.
+  - Editing the schedule (`PATCH /reminders/{id}` with `scheduled_at`/`repeat_*`/`lead_minutes`) **restarts** it from the new date via `_apply_schedule_edit`: `triggered_count` goes back to 0 and the earlier fires move into `occurrence_base`, which `_fire_reminder` adds to the occurrence number so credit idempotency keys never repeat. Without `scheduled_at` it carries on from the next due fire, and a PATCH that repeats the stored schedule doesn't restart anything.
 - **Reminder field semantics** (enforced by `ReminderCreate` and must be mirrored in any client-side validation):
   - `repeat_count`: `1` = fire once, `-1` = unlimited until stopped, `N` = N times (≤ 9999).
   - `repeat_interval_hours`: float, clamped `0.0167` (1 min) .. `43800` (5 years). Client unit dropdown maps minutes/hours/days/weeks/months/years to hours.

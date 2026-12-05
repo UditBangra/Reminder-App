@@ -237,6 +237,9 @@ class ReminderUpdate(BaseModel):
     repeat_count: Optional[int] = Field(default=None, ge=-1, le=9999)
     repeat_interval_hours: Optional[float] = Field(default=None, ge=0.016, le=43800)
     lead_minutes: Optional[int] = Field(default=None, ge=0)
+    # The editing device's IANA zone; saved only when the schedule changes (it
+    # anchors monthly/yearly repeats to the user's wall clock).
+    timezone: Optional[str] = Field(default=None, max_length=64)
     # For a reminder for someone else: fill in their number / email when a channel
     # that needs it is switched on later.
     target_phone: Optional[str] = Field(default=None, max_length=30)
@@ -1276,7 +1279,9 @@ async def _fire_reminder(reminder_id: str) -> None:
 
     # Every server-sent WhatsApp/SMS/email is paid for from the creator's credits.
     # Manual sends to "someone else" go from the creator's own phone and cost nothing.
-    occurrence = r.get("triggered_count", 0)
+    # occurrence_base counts the fires before the schedule was last edited (which
+    # resets triggered_count), so each real occurrence keeps its own charge key.
+    occurrence = r.get("occurrence_base", 0) + r.get("triggered_count", 0)
     skipped_no_credits: list[str] = []
     charged_any = False
 
@@ -2298,6 +2303,62 @@ async def mark_channel_sent(rid: str, body: MarkSentIn, current=Depends(get_curr
     return out
 
 
+_SCHEDULE_FIELDS = ("scheduled_at", "repeat_count", "repeat_interval_hours", "lead_minutes")
+
+
+def _apply_schedule_edit(r: dict, updates: dict, tz_name: Optional[str]) -> None:
+    """Turn a schedule change in a PATCH into a fresh start from the new date.
+
+    The next fire is scheduled_at + interval x triggered_count, so a new date on a
+    reminder that has already fired would land several intervals late. Instead the
+    schedule restarts: triggered_count goes back to 0 (repeats count again from the
+    new date, as if the reminder had been deleted and created again) and the fires
+    so far move into occurrence_base so credit charges stay unique. Without a new
+    scheduled_at, a repeat-only change carries on from the occurrence due next.
+    Drops the schedule keys from `updates` when nothing actually changed."""
+    if not any(k in updates for k in _SCHEDULE_FIELDS):
+        return
+    if updates.get("repeat_count") == 0:
+        raise HTTPException(400, "Repeat count must be 1 or more, or unlimited.")
+    lead = updates.get("lead_minutes", r.get("lead_minutes", 0))
+    if "scheduled_at" in updates:
+        try:
+            start = _parse_iso(updates["scheduled_at"])
+        except Exception:
+            raise HTTPException(400, "Please pick a valid date and time.")
+        scheduled_at = updates["scheduled_at"]
+    else:
+        nxt = r.get("next_fire_at")
+        if not nxt:
+            raise HTTPException(400, "Pick a new date and time for this reminder.")
+        start = _parse_iso(nxt) + timedelta(minutes=r.get("lead_minutes", 0))
+        scheduled_at = start.isoformat()
+    unchanged = (
+        start == _parse_iso(r["scheduled_at"])
+        and updates.get("repeat_count", r.get("repeat_count", 1)) == r.get("repeat_count", 1)
+        and float(updates.get("repeat_interval_hours", r.get("repeat_interval_hours", 24)))
+        == float(r.get("repeat_interval_hours", 24))
+        and lead == r.get("lead_minutes", 0)
+    )
+    if unchanged:
+        for k in _SCHEDULE_FIELDS:
+            updates.pop(k, None)
+        return
+    if r.get("status") not in ("pending", "active"):
+        raise HTTPException(400, "This reminder has finished. Reschedule it from History instead.")
+    if start - timedelta(minutes=lead) < datetime.now(timezone.utc) - timedelta(minutes=1):
+        raise HTTPException(400, "Pick a date and time in the future.")
+    updates["scheduled_at"] = scheduled_at
+    updates["triggered_count"] = 0
+    updates["occurrence_base"] = r.get("occurrence_base", 0) + r.get("triggered_count", 0)
+    if tz_name:
+        try:
+            pytz.timezone(tz_name)
+            updates["timezone"] = tz_name
+        except Exception:
+            pass  # unknown zone name: keep the saved one
+
+
 @api.patch("/reminders/{rid}", response_model=ReminderOut)
 async def update_reminder(rid: str, body: ReminderUpdate, current=Depends(get_current_user)):
     r = await db.reminders.find_one({"id": rid, "user_id": current["id"]}, {"_id": 0})
@@ -2306,8 +2367,7 @@ async def update_reminder(rid: str, body: ReminderUpdate, current=Depends(get_cu
     updates = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
     target_phone = updates.pop("target_phone", None)
     target_email = updates.pop("target_email", None)
-    if "scheduled_at" in updates:
-        _parse_iso(updates["scheduled_at"])  # validate
+    _apply_schedule_edit(r, updates, updates.pop("timezone", None))
     if "channels" in updates:
         chans = list(dict.fromkeys(updates["channels"]))  # dedupe, keep order
         if not chans:
