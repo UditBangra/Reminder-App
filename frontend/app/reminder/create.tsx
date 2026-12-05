@@ -24,44 +24,20 @@ import { formatCredits, useBilling } from "../../src/billing";
 import { combineDateTime, fmtDate, fmtDay, isValidEmail } from "../../src/utils";
 import { maybeAskForRating, recordReminderCreated } from "../../src/rating";
 import { isValidPhoneNumber } from "../../src/countries";
+import {
+  RepeatUnit,
+  UnitDropdown,
+  digitsOnly,
+  intervalHours,
+  repeatCountFromText,
+  repeatError,
+  splitInterval,
+} from "../../src/repeat";
 
 type Channel = "push" | "whatsapp" | "email" | "sms";
 type Contact = { id: string; name: string; phone?: string; email?: string };
-type RepeatUnit = "min" | "hour" | "day" | "week" | "month" | "year";
 
 const STEPS = ["Event", "Timing", "Delivery", "Target"];
-
-const UNIT_HOURS: Record<RepeatUnit, number> = {
-  min: 1 / 60,
-  hour: 1,
-  day: 24,
-  week: 168,
-  month: 720,
-  year: 8760,
-};
-
-const UNIT_OPTIONS: { value: RepeatUnit; label: string }[] = [
-  { value: "min", label: "Minutes" },
-  { value: "hour", label: "Hours" },
-  { value: "day", label: "Days" },
-  { value: "week", label: "Weekly" },
-  { value: "month", label: "Monthly" },
-  { value: "year", label: "Yearly" },
-];
-
-// Per-unit interval limits (all equal ≤ 5 years; backend caps at 43800 hours)
-const UNIT_MAX: Record<RepeatUnit, { max: number; label: string }> = {
-  min: { max: 10080, label: "minutes (1 week)" },
-  hour: { max: 8760, label: "hours (1 year)" },
-  day: { max: 365, label: "days (1 year)" },
-  week: { max: 52, label: "weeks (1 year)" },
-  month: { max: 24, label: "months (2 years)" },
-  year: { max: 5, label: "years" },
-};
-
-const MAX_REPEAT_COUNT = 50;
-
-const digitsOnly = (t: string) => t.replace(/[^0-9]/g, "");
 
 export default function CreateReminder() {
   const router = useRouter();
@@ -146,26 +122,9 @@ export default function CreateReminder() {
         const rc = r.repeat_count ?? 1;
         setRepeatEnabled(rc === -1 || rc > 1);
         setRepeatCount(rc === -1 ? "0" : rc > 1 ? String(rc) : "");
-        const hours = r.repeat_interval_hours ?? 24;
-        if (hours < 1) {
-          setRepeatUnit("min");
-          setRepeatValue(String(Math.round(hours * 60)));
-        } else if (hours % 8760 === 0) {
-          setRepeatUnit("year");
-          setRepeatValue(String(hours / 8760));
-        } else if (hours % 720 === 0) {
-          setRepeatUnit("month");
-          setRepeatValue(String(hours / 720));
-        } else if (hours % 168 === 0) {
-          setRepeatUnit("week");
-          setRepeatValue(String(hours / 168));
-        } else if (hours % 24 === 0) {
-          setRepeatUnit("day");
-          setRepeatValue(String(hours / 24));
-        } else {
-          setRepeatUnit("hour");
-          setRepeatValue(String(hours));
-        }
+        const iv = splitInterval(r.repeat_interval_hours ?? 24);
+        setRepeatUnit(iv.unit);
+        setRepeatValue(iv.value);
         // Keep the original date and time when it's still ahead; a past one
         // falls back to the "5 minutes from now" default.
         const original = r.scheduled_at ? new Date(r.scheduled_at) : null;
@@ -196,7 +155,7 @@ export default function CreateReminder() {
     setChannels((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [...prev, c]));
   };
 
-  const computeRepeatHours = () => (parseFloat(repeatValue) || 0) * UNIT_HOURS[repeatUnit];
+  const computeRepeatHours = () => intervalHours(repeatValue, repeatUnit);
 
   // One phone number serves both WhatsApp and SMS — label reflects what's selected
   const phoneFieldLabel = (() => {
@@ -242,17 +201,8 @@ export default function CreateReminder() {
         return "Scheduled time is in the past.";
       }
       if (repeatEnabled) {
-        const rc = repeatCount.trim();
-        if (rc === "") return "Enter how many times to repeat (0 for unlimited).";
-        const n = parseInt(rc);
-        if (isNaN(n) || n < 0) return "Repeat count must be 0 or a positive number.";
-        if (n > MAX_REPEAT_COUNT) return `Repeat count can't exceed ${MAX_REPEAT_COUNT}.`;
-        const iv = repeatValue.trim();
-        if (iv === "") return "Enter the repeat interval.";
-        const v = parseInt(iv);
-        if (isNaN(v) || v < 1) return "Repeat interval must be at least 1.";
-        const { max, label } = UNIT_MAX[repeatUnit];
-        if (v > max) return `Repeat interval can't exceed ${max} ${label}.`;
+        const repeatErr = repeatError(repeatCount, repeatValue, repeatUnit);
+        if (repeatErr) return repeatErr;
       }
     } else if (step === 2) {
       if (channels.length === 0) return "Select at least one delivery method.";
@@ -296,8 +246,7 @@ export default function CreateReminder() {
     setSaving(true);
     try {
       // Toggle off = one-time reminder; "0" = unlimited (-1 for the API)
-      const rcStr = repeatCount.trim();
-      const rcNum = !repeatEnabled || rcStr === "" ? 1 : parseInt(rcStr) === 0 ? -1 : parseInt(rcStr) || 1;
+      const rcNum = repeatCountFromText(repeatEnabled, repeatCount);
       const body = {
         title: title.trim(),
         message: message.trim(),
@@ -725,75 +674,6 @@ function ChannelTile({
     </TouchableOpacity>
   );
 }
-
-function UnitDropdown({ value, onChange }: { value: RepeatUnit; onChange: (u: RepeatUnit) => void }) {
-  const [open, setOpen] = useState(false);
-  const current = UNIT_OPTIONS.find((o) => o.value === value)!;
-  return (
-    <>
-      <TouchableOpacity style={ddStyles.trigger} activeOpacity={0.85} onPress={() => setOpen(true)} testID="wizard-repeat-unit">
-        <Text style={ddStyles.triggerText}>{current.label}</Text>
-        <Ionicons name="chevron-down" size={14} color={colors.textMuted} />
-      </TouchableOpacity>
-      <Modal transparent animationType="fade" visible={open} onRequestClose={() => setOpen(false)}>
-        <TouchableOpacity style={ddStyles.overlay} activeOpacity={1} onPress={() => setOpen(false)}>
-          <View style={ddStyles.menu}>
-            {UNIT_OPTIONS.map((o) => {
-              const selected = o.value === value;
-              return (
-                <TouchableOpacity
-                  key={o.value}
-                  style={[ddStyles.item, selected && { backgroundColor: colors.primaryTint }]}
-                  onPress={() => {
-                    onChange(o.value);
-                    setOpen(false);
-                  }}
-                  testID={`repeat-unit-${o.value}`}
-                >
-                  <Text style={{ color: selected ? colors.primary : colors.text, fontSize: 15, fontWeight: selected ? "700" : "500" }}>
-                    {o.label}
-                  </Text>
-                  {selected && <Ionicons name="checkmark" size={16} color={colors.primary} />}
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </TouchableOpacity>
-      </Modal>
-    </>
-  );
-}
-
-const ddStyles = StyleSheet.create({
-  trigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    height: 44,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.sm,
-    backgroundColor: colors.surface,
-  },
-  triggerText: { color: colors.text, fontSize: 15, fontWeight: "600" },
-  overlay: { flex: 1, backgroundColor: colors.overlay, justifyContent: "center", padding: spacing.lg },
-  menu: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    paddingVertical: 6,
-    width: "100%",
-    maxWidth: 380,
-    alignSelf: "center",
-  },
-  item: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: spacing.md,
-    paddingVertical: 13,
-  },
-});
 
 function ContactDropdown({
   contacts,

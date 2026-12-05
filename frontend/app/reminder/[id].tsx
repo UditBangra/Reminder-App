@@ -12,6 +12,7 @@ import {
   TextInput,
   KeyboardAvoidingView,
   ActivityIndicator,
+  Switch,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, useFocusEffect } from "expo-router";
@@ -19,8 +20,19 @@ import { Ionicons } from "@expo/vector-icons";
 import { Button, Card, SectionTitle, Badge } from "../../src/ui";
 import { colors, radius, spacing } from "../../src/theme";
 import { apiFetch } from "../../src/api";
-import { fmtDate, fmtRelative, isValidEmail } from "../../src/utils";
+import { combineDateTime, fmtDate, fmtDay, fmtRelative, isValidEmail } from "../../src/utils";
 import { formatCredits, useBilling } from "../../src/billing";
+import { PickerSheet } from "../../src/PickerSheet";
+import {
+  MAX_REPEAT_COUNT,
+  RepeatUnit,
+  UnitDropdown,
+  digitsOnly,
+  intervalHours,
+  repeatCountFromText,
+  repeatError,
+  splitInterval,
+} from "../../src/repeat";
 
 type Reminder = {
   id: string;
@@ -61,7 +73,8 @@ export default function ReminderDetail() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const [r, setR] = useState<Reminder | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [editingChannels, setEditingChannels] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState(false);
 
   const load = async () => {
     try {
@@ -164,6 +177,8 @@ export default function ReminderDetail() {
     }
   };
 
+  const canEdit = !!r && (r.status === "pending" || r.status === "active");
+
   if (!r) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.background, alignItems: "center", justifyContent: "center" }}>
@@ -203,7 +218,11 @@ export default function ReminderDetail() {
           {r.message ? <Text style={styles.msg}>{r.message}</Text> : null}
         </View>
 
-        <Card style={{ marginTop: spacing.md }}>
+        <View style={[styles.sectionHead, { marginTop: spacing.lg }]}>
+          <SectionTitle>Schedule</SectionTitle>
+          {canEdit && <EditPill onPress={() => setEditingSchedule(true)} testID="edit-schedule" />}
+        </View>
+        <Card>
           <Row icon="calendar-outline" label="Scheduled" value={fmtDate(r.scheduled_at)} />
           {r.next_fire_at && (
             <>
@@ -230,14 +249,9 @@ export default function ReminderDetail() {
         </Card>
 
         <View style={{ marginTop: spacing.lg }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <View style={styles.sectionHead}>
             <SectionTitle>Delivery channels</SectionTitle>
-            {(r.status === "pending" || r.status === "active") && (
-              <TouchableOpacity onPress={() => setEditing(true)} hitSlop={8} style={styles.editBtn} testID="edit-channels">
-                <Ionicons name="create-outline" size={15} color={colors.primary} />
-                <Text style={styles.editText}>Edit</Text>
-              </TouchableOpacity>
-            )}
+            {canEdit && <EditPill onPress={() => setEditingChannels(true)} testID="edit-channels" />}
           </View>
           {r.pending_channels && r.pending_channels.length > 0 && (
             <Card
@@ -302,12 +316,226 @@ export default function ReminderDetail() {
         )}
       </ScrollView>
       <EditChannelsSheet
-        visible={editing}
+        visible={editingChannels}
         reminder={r}
-        onClose={() => setEditing(false)}
-        onSaved={(fresh) => { setR(fresh); setEditing(false); }}
+        onClose={() => setEditingChannels(false)}
+        onSaved={(fresh) => { setR(fresh); setEditingChannels(false); }}
+      />
+      <EditScheduleSheet
+        visible={editingSchedule}
+        reminder={r}
+        onClose={() => setEditingSchedule(false)}
+        onSaved={(fresh) => { setR(fresh); setEditingSchedule(false); }}
       />
     </SafeAreaView>
+  );
+}
+
+function EditPill({ onPress, testID }: { onPress: () => void; testID: string }) {
+  return (
+    <TouchableOpacity onPress={onPress} hitSlop={8} style={styles.editBtn} testID={testID}>
+      <Ionicons name="create-outline" size={15} color={colors.primary} />
+      <Text style={styles.editText}>Edit</Text>
+    </TouchableOpacity>
+  );
+}
+
+// When the reminder is next due (in the future), else 5 minutes from now. Starting
+// from the next one means changing only the repeat keeps that reminder where it is.
+function upcomingTime(r: Reminder): Date {
+  const lead = (r.lead_minutes || 0) * 60000;
+  const candidates = [
+    r.next_fire_at ? new Date(r.next_fire_at).getTime() + lead : NaN,
+    new Date(r.scheduled_at).getTime(),
+  ];
+  const t = candidates.find((x) => !isNaN(x) && x > Date.now()) ?? Date.now() + 5 * 60000;
+  const d = new Date(t);
+  d.setSeconds(0, 0);
+  return d;
+}
+
+// Change the date, time and repeat of a reminder that's still running. Saving starts
+// it again from the picked date (repeat counts start over), which is what deleting
+// and re-creating it used to do. The backend applies the same limits.
+function EditScheduleSheet({
+  visible,
+  reminder,
+  onClose,
+  onSaved,
+}: {
+  visible: boolean;
+  reminder: Reminder;
+  onClose: () => void;
+  onSaved: (r: Reminder) => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const [when, setWhen] = useState<Date>(() => upcomingTime(reminder));
+  const [showDate, setShowDate] = useState(false);
+  const [showTime, setShowTime] = useState(false);
+  const [repeatEnabled, setRepeatEnabled] = useState(false);
+  const [repeatCount, setRepeatCount] = useState("");
+  const [repeatValue, setRepeatValue] = useState("1");
+  const [repeatUnit, setRepeatUnit] = useState<RepeatUnit>("day");
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+  const [startedAt, setStartedAt] = useState(0);
+
+  // Start from the saved schedule each time the sheet opens.
+  React.useEffect(() => {
+    if (!visible) return;
+    const start = upcomingTime(reminder);
+    setWhen(start);
+    setStartedAt(start.getTime());
+    const rc = reminder.repeat_count;
+    setRepeatEnabled(rc === -1 || rc > 1);
+    setRepeatCount(rc === -1 ? "0" : rc > 1 ? String(rc) : "");
+    const iv = splitInterval(reminder.repeat_interval_hours || 24);
+    setRepeatValue(iv.value);
+    setRepeatUnit(iv.unit);
+    setErr("");
+  }, [visible, reminder]);
+
+  // Reminders made elsewhere may repeat more than the app's usual cap; keep them valid.
+  const maxCount = Math.max(MAX_REPEAT_COUNT, reminder.repeat_count);
+
+  const save = async () => {
+    setErr("");
+    if (when.getTime() < Date.now() - 60000) return setErr("Pick a date and time in the future.");
+    if (repeatEnabled) {
+      const repeatErr = repeatError(repeatCount, repeatValue, repeatUnit, maxCount);
+      if (repeatErr) return setErr(repeatErr);
+    }
+    const count = repeatCountFromText(repeatEnabled, repeatCount);
+    const hours = count === 1 ? reminder.repeat_interval_hours : intervalHours(repeatValue, repeatUnit);
+    const unchanged =
+      when.getTime() === startedAt &&
+      count === reminder.repeat_count &&
+      (count === 1 || hours === reminder.repeat_interval_hours);
+    if (unchanged) return onClose();
+    setSaving(true);
+    try {
+      const fresh = await apiFetch<Reminder>(`/reminders/${reminder.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          scheduled_at: when.toISOString(),
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+          repeat_count: count,
+          repeat_interval_hours: hours,
+        }),
+      });
+      onSaved(fresh);
+    } catch (e: any) {
+      setErr(e.message || "Couldn't save the schedule. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        <TouchableOpacity style={sheet.backdrop} activeOpacity={1} onPress={onClose} />
+        <View style={[sheet.panel, { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.sm }]}>
+          <View style={sheet.handle} />
+          <Text style={sheet.title}>Schedule</Text>
+          <Text style={sheet.sub}>Pick when it should go off next. Repeats count again from this date.</Text>
+
+          <ScrollView style={{ maxHeight: 460 }} keyboardShouldPersistTaps="handled">
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <TouchableOpacity style={sheet.pickBtn} onPress={() => setShowDate(true)} testID="edit-sched-date">
+                <Ionicons name="calendar-outline" size={18} color={colors.primary} />
+                <Text style={sheet.pickVal}>{fmtDay(when)}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[sheet.pickBtn, { flex: 0, minWidth: 110 }]} onPress={() => setShowTime(true)} testID="edit-sched-time">
+                <Ionicons name="time-outline" size={18} color={colors.primary} />
+                <Text style={sheet.pickVal}>
+                  {String(when.getHours()).padStart(2, "0")}:{String(when.getMinutes()).padStart(2, "0")}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={sheet.nextNote}>
+              <Ionicons name="flash" size={16} color={colors.primary} />
+              <Text style={{ marginLeft: 8, color: colors.text, flex: 1 }}>Next reminder {fmtDate(when.toISOString())}</Text>
+            </View>
+
+            <View style={sheet.repeatBox}>
+              <View style={sheet.repeatHeader}>
+                <Text style={sheet.repeatTitle}>Repeat Reminders</Text>
+                <Switch
+                  value={repeatEnabled}
+                  onValueChange={(v) => { setErr(""); setRepeatEnabled(v); }}
+                  trackColor={{ false: colors.border, true: colors.primary }}
+                  thumbColor="#fff"
+                  testID="edit-sched-repeat-toggle"
+                />
+              </View>
+              <View pointerEvents={repeatEnabled ? "auto" : "none"} style={{ opacity: repeatEnabled ? 1 : 0.4 }}>
+                <View style={sheet.inlineRow}>
+                  <Text style={sheet.inlineText}>Repeat</Text>
+                  <TextInput
+                    style={sheet.inlineInput}
+                    keyboardType="numeric"
+                    placeholder="—"
+                    placeholderTextColor={colors.textMuted}
+                    value={repeatCount}
+                    onChangeText={(t) => setRepeatCount(digitsOnly(t))}
+                    maxLength={String(maxCount).length}
+                    editable={repeatEnabled}
+                    testID="edit-sched-repeat-count"
+                  />
+                  <Text style={sheet.inlineText}>times</Text>
+                </View>
+                <Text style={sheet.repeatHint}>Type 0 for unlimited repeats until I stop.</Text>
+                <View style={[sheet.inlineRow, { marginTop: spacing.md, flexWrap: "wrap" }]}>
+                  <Text style={sheet.inlineText}>Every</Text>
+                  <TextInput
+                    style={sheet.inlineInput}
+                    keyboardType="numeric"
+                    value={repeatValue}
+                    onChangeText={(t) => setRepeatValue(digitsOnly(t))}
+                    maxLength={5}
+                    editable={repeatEnabled}
+                    testID="edit-sched-repeat-value"
+                  />
+                  <UnitDropdown value={repeatUnit} onChange={setRepeatUnit} />
+                </View>
+              </View>
+            </View>
+          </ScrollView>
+
+          {err ? <Text style={sheet.err}>{err}</Text> : null}
+          <View style={{ flexDirection: "row", gap: 10, marginTop: spacing.md }}>
+            <View style={{ flex: 1 }}>
+              <Button label="Cancel" variant="secondary" onPress={onClose} testID="edit-sched-cancel" />
+            </View>
+            <View style={{ flex: 1 }}>
+              {saving ? (
+                <View style={sheet.savingBox}><ActivityIndicator color="#fff" /></View>
+              ) : (
+                <Button label="Save" onPress={save} testID="edit-sched-save" />
+              )}
+            </View>
+          </View>
+        </View>
+
+        {/* Inside this Modal so iOS can show them on top of the sheet */}
+        <PickerSheet
+          visible={showDate}
+          initial={when}
+          mode="date"
+          onClose={() => setShowDate(false)}
+          onConfirm={(d) => { setErr(""); setWhen((prev) => combineDateTime(d, prev)); }}
+        />
+        <PickerSheet
+          visible={showTime}
+          initial={when}
+          mode="time"
+          onClose={() => setShowTime(false)}
+          onConfirm={(d) => { setErr(""); setWhen((prev) => combineDateTime(prev, d)); }}
+        />
+      </KeyboardAvoidingView>
+    </Modal>
   );
 }
 
@@ -527,6 +755,50 @@ const sheet = StyleSheet.create({
     color: colors.text,
   },
   err: { color: colors.danger, fontSize: 13, marginTop: spacing.sm },
+  pickBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 14,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  pickVal: { color: colors.text, marginLeft: 8, fontWeight: "600" },
+  nextNote: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: colors.primaryTint,
+    borderRadius: radius.md,
+    padding: 12,
+    marginTop: spacing.sm,
+  },
+  repeatBox: {
+    marginTop: spacing.md,
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.md,
+  },
+  repeatHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: spacing.md },
+  repeatTitle: { fontSize: 15, fontWeight: "700", color: colors.text },
+  inlineRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  inlineText: { color: colors.text, fontSize: 15, fontWeight: "500" },
+  inlineInput: {
+    minWidth: 64,
+    height: 44,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    backgroundColor: colors.surface,
+    paddingHorizontal: 12,
+    fontSize: 16,
+    color: colors.text,
+    textAlign: "center",
+  },
+  repeatHint: { fontSize: 12, color: colors.textMuted, marginTop: 6 },
   savingBox: {
     height: 52,
     borderRadius: radius.pill,
@@ -583,6 +855,7 @@ const styles = StyleSheet.create({
     width: 36, height: 36, borderRadius: 10, backgroundColor: colors.primaryTint,
     alignItems: "center", justifyContent: "center", marginRight: 10,
   },
+  sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   editBtn: {
     flexDirection: "row",
     alignItems: "center",
